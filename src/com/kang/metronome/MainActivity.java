@@ -36,7 +36,9 @@ public class MainActivity extends Activity {
     static final int DARK = Color.rgb(25, 40, 60);
 
     int bpm = 90, beats = 4, subdiv = 1, rampMode = 0; // ramp: 0 off,1 every4bars+2,2 every8bars+2
-    boolean accent = true, playing = false;
+    boolean playing = false;
+    volatile int accentMask = 1; // bit i = 第 i+1 拍重音，可複選
+    volatile int currentBeat = -1;
     int rampTarget = 0, barCount = 0;
     long startNano = 0, playStartMs = 0;
     volatile boolean threadRun = false;
@@ -68,7 +70,10 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = getSharedPreferences("metronome", MODE_PRIVATE);
         bpm = prefs.getInt("bpm", 90); beats = prefs.getInt("beats", 4);
-        subdiv = prefs.getInt("subdiv", 1); accent = prefs.getBoolean("accent", true);
+        subdiv = prefs.getInt("subdiv", 1);
+        accentMask = prefs.contains("accentMask")
+            ? AccentMask.sanitize(prefs.getInt("accentMask", 1))
+            : AccentMask.defaultMask(prefs.getBoolean("accent", true));
         initSound();
         buildUi();
         refreshAll();
@@ -76,7 +81,8 @@ public class MainActivity extends Activity {
 
     void save() {
         prefs.edit().putInt("bpm", bpm).putInt("beats", beats)
-            .putInt("subdiv", subdiv).putBoolean("accent", accent).apply();
+            .putInt("subdiv", subdiv).putInt("accentMask", accentMask)
+            .putBoolean("accent", accentMask != 0).apply(); // accent 保留舊版相容
     }
 
     // ---------- sound: synthesized clicks ----------
@@ -160,7 +166,7 @@ public class MainActivity extends Activity {
         LinearLayout header = row();
         TextView title = label("拍拍樂", 21, true); title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         header.addView(title, fixedW(86, 30));
-        TextView sub = label("Paipaile v1.0 (Changelog) (授權)", 11.5f, false);
+        TextView sub = label("Paipaile v1.1 (Changelog) (授權)", 11.5f, false);
         sub.setGravity(Gravity.END | Gravity.CENTER_VERTICAL); sub.setTextColor(Color.GRAY);
         sub.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { showTextPage(); }
@@ -174,7 +180,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         dotsRow = row(); root.addView(dotsRow, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(30)));
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(36)));
 
         // BPM 列：大數字 + 術語/提示上下疊
         LinearLayout bpmRow = row();
@@ -283,7 +289,9 @@ public class MainActivity extends Activity {
         LinearLayout r4 = row();
         accentBtn = btn(""); accentBtn.setTextSize(14);
         accentBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { accent = !accent; save(); refreshAll(); }
+            public void onClick(View v) {
+                accentMask = accentMask == 0 ? 1 : 0; save(); refreshAll();
+            }
         });
         r4.addView(accentBtn, weightH(40));
         rampBtn = btn(""); rampBtn.setTextSize(14);
@@ -439,7 +447,11 @@ public class MainActivity extends Activity {
     int presetBpm(int i) { return prefs.getInt("preset" + i + "_bpm", PRESET_BPM[i]); }
     int presetBeats(int i) { return prefs.getInt("preset" + i + "_beats", PRESET_BEATS[i]); }
     int presetSubdiv(int i) { return prefs.getInt("preset" + i + "_subdiv", 1); }
-    boolean presetAccent(int i) { return prefs.getBoolean("preset" + i + "_accent", true); }
+    int presetAccentMask(int i) {
+        return prefs.contains("preset" + i + "_accentMask")
+            ? AccentMask.sanitize(prefs.getInt("preset" + i + "_accentMask", 1))
+            : AccentMask.defaultMask(prefs.getBoolean("preset" + i + "_accent", true));
+    }
     int presetRamp(int i) { return prefs.getInt("preset" + i + "_ramp", 0); }
 
     void refreshPresets() {
@@ -447,7 +459,7 @@ public class MainActivity extends Activity {
             Button b = presetBtns.get(i);
             b.setText(presetName(i) + "\n" + presetBpm(i) + "・" + presetBeats(i) + "拍");
             boolean match = bpm == presetBpm(i) && beats == presetBeats(i)
-                && subdiv == presetSubdiv(i) && accent == presetAccent(i)
+                && subdiv == presetSubdiv(i) && accentMask == presetAccentMask(i)
                 && rampMode == presetRamp(i);
             styleToggle(b, match);
         }
@@ -455,7 +467,7 @@ public class MainActivity extends Activity {
     void applyPreset(int i) {
         bpm = Math.max(30, Math.min(240, presetBpm(i)));
         beats = presetBeats(i); subdiv = presetSubdiv(i);
-        accent = presetAccent(i); rampMode = presetRamp(i);
+        accentMask = presetAccentMask(i); rampMode = presetRamp(i);
         save(); refreshAll(); restartIfPlaying();
         Toast.makeText(this, "已套用「" + presetName(i) + "」", Toast.LENGTH_SHORT).show();
     }
@@ -465,7 +477,8 @@ public class MainActivity extends Activity {
             .putInt("preset" + i + "_bpm", bpm)
             .putInt("preset" + i + "_beats", beats)
             .putInt("preset" + i + "_subdiv", subdiv)
-            .putBoolean("preset" + i + "_accent", accent)
+            .putInt("preset" + i + "_accentMask", accentMask)
+            .putBoolean("preset" + i + "_accent", accentMask != 0)
             .putInt("preset" + i + "_ramp", rampMode)
             .apply();
         refreshPresets();
@@ -480,21 +493,35 @@ public class MainActivity extends Activity {
         int[] beatOpts = {2, 3, 4, 6};
         for (int i = 0; i < beatBtns.size(); i++) styleToggle(beatBtns.get(i), beats == beatOpts[i]);
         for (int i = 0; i < subBtns.size(); i++) styleToggle(subBtns.get(i), subdiv == i + 1);
-        accentBtn.setText("第一拍重音：" + (accent ? "開" : "關"));
-        styleToggle(accentBtn, accent);
+        String accLabel = "重音：" + AccentMask.label(accentMask, beats) + "（點拍點改）";
+        accentBtn.setText(accLabel);
+        accentBtn.setTextSize(accLabel.length() > 15 ? 11 : 13);
+        styleToggle(accentBtn, accentMask != 0);
         rampBtn.setText(rampMode == 0 ? "自動漸快：關"
             : rampMode == 1 ? "漸快：每4小節+2" : "漸快：每8小節+2");
         styleToggle(rampBtn, rampMode != 0);
         rampText.setText(rampMode == 0 ? "" :
             "每 " + (rampMode == 1 ? 4 : 8) + " 小節 +2，最高 +40");
-        rebuildDots(-1);
+        rebuildDots(currentBeat);
     }
     void rebuildDots(int active) {
+        currentBeat = active;
         dotsRow.removeAllViews();
         for (int i = 0; i < beats; i++) {
-            TextView d = label(i == active ? "●" : "○", 22, true);
-            d.setTextColor(i == active ? (i == 0 && accent ? ORANGE : BLUE) : Color.LTGRAY);
-            d.setPadding(dp(6), 0, dp(6), 0);
+            final int beat = i;
+            boolean acc = AccentMask.isAccent(accentMask, i);
+            // 重音拍：橘色實心；一般拍：灰色空心；播放到的拍放大
+            TextView d = label(acc || i == active ? "●" : "○", i == active ? 27 : 22, true);
+            d.setTextColor(acc ? ORANGE : i == active ? BLUE : Color.LTGRAY);
+            d.setPadding(dp(10), 0, dp(10), 0);
+            d.setClickable(true);
+            d.setContentDescription("第" + (i + 1) + "拍" + (acc ? "重音，點一下取消" : "，點一下設為重音"));
+            d.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    accentMask = AccentMask.toggle(accentMask, beat);
+                    save(); refreshAll();
+                }
+            });
             dotsRow.addView(d);
         }
     }
@@ -560,7 +587,7 @@ public class MainActivity extends Activity {
             // main beat
             waitUntil(next);
             if (!threadRun) break;
-            click(curBeat == 0 && accent ? sndAccent : sndNormal);
+            click(AccentMask.isAccent(accentMask, curBeat) ? sndAccent : sndNormal);
             handler.post(new Runnable() { public void run() { if (playing) rebuildDots(curBeat); } });
             // subdivisions
             for (int s = 1; s < subdiv && threadRun; s++) {
